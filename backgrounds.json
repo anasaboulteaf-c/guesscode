@@ -1,0 +1,5 @@
+{
+  "panels": {
+    "home": { "image": "home_bg.gif", "v": 1, "offsetX": 0, "offsetY": 0, "scaleX": 1, "scaleY": 1, "opacity": 0.5 }
+  }
+}
