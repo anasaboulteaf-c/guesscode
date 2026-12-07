@@ -3,9 +3,9 @@
     "home": [
       { "start": "2026-12-20 00:00", "end": "2027-01-02 23:59",
         "light": "home_xmas_light.gif", "dark": "home_xmas_dark.gif", "v": 2,
-        "offsetX": 0, "offsetY": 0, "scaleX": 1, "scaleY": 1, "opacityLight": 0.8, "opacityDark": 0.7 }
+        "offsetX": 0, "offsetY": 0, "scaleX": 1, "scaleY": 1, "opacityLight": 0.8, "opacityDark": 0.7 },
       { "start": "2026-12-01 00:00", "end": "2027-01-15 23:59",
-        "light": "home_newyear_light.gif", "dark": "home_newyear_dark.gif", "v": 2,
+        "light": "home_newyear_light.gif", "dark": "home_newyear_dark.gif", "v": 1,
         "offsetX": 0, "offsetY": 0, "scaleX": 1, "scaleY": 1, "opacityLight": 0.8, "opacityDark": 0.7 }
     ]
   }
