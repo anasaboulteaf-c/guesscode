@@ -1,98 +1,1156 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Privacy Policy – Guess Code</title>
-<style>
-  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;line-height:1.6;max-width:760px;margin:0 auto;padding:24px 18px 60px;color:#1f2933;background:#fff}
-    .banner{background:#1f1f1f;border-radius:14px;text-align:center;padding:18px 10px;margin-bottom:18px}
-  .banner img{max-width:80%;height:auto}
-  h1{font-size:1.8rem;margin-bottom:4px}
-  h2{font-size:1.15rem;margin-top:2rem;padding-top:.6rem;border-top:1px solid #d9e2ec;color:#3a5a78}
-  .meta{color:#6b7c8d;font-size:.9rem}
-  table{border-collapse:collapse;width:100%;margin:.6rem 0;font-size:.92rem}
-  th,td{border:1px solid #d9e2ec;padding:8px 10px;text-align:left;vertical-align:top}
-  th{background:#eef3f7}
-  @media (prefers-color-scheme:dark){
-    body{background:#1f1f1f;color:#e4e9ee} h2{color:#8fb2cf;border-color:#3a4650}
-    th{background:#26313b} th,td{border-color:#3a4650} .meta{color:#9aa8b5}
-  }
-</style>
-</head>
-<body>
+// Guess Code relay: passes text lines between the two players of a room, plus profiles, backup, world rank, block and report.
+// Host:  wss://HOST/ws?role=host            (new room)   or  ...&code=K7P2  (come back to the room)
+// Guest: wss://HOST/ws?role=guest&code=K7P2&owner=DEVICEID
+// Open games: GET https://HOST/rooms  ->  [{"code":"K7P2","name":"Anas phone"}]
+// Host name: ...role=host&name=Anas%20phone
+// Server -> client control messages (the game itself never sends these):
+//   ROOM|CODE|PEER     you are in room CODE; PEER = 1 if the other player is there
+//   PEER|1  /  PEER|0  the other player came / left
+//   ERR|nocode         the room does not exist
+//   ERR|busy           another phone is just asking to join this room
+//
+// Profile API (all POST with JSON, except GET /ping and GET /rank/top):
+//   /profile/create  {name, avatar, country}             -> {id, token}
+//   /profile/update  {id, token, name, avatar, country}  -> {ok}
+//   /profile/delete  {id, token}                         -> {ok}
+//   /stats/save      {id, token, data, data_version, app_version, rank_total, level} -> {ok, updated_at}
+//   /stats/load      {id, token}                         -> {data, updated_at, name, avatar, plan, pro_since, created_at}
+//   /rank            {id, token}                         -> {top:[...50 without blocked players], me:{place, level, rank_total}}
+//   /player          {id, token, player_id}              -> public view of one player
+//   /block           {id, token, player_id}              -> {ok}
+//   /unblock         {id, token, player_id}              -> {ok}
+//   /blocks          {id, token}                         -> {blocks:[{id, name, avatar, country, level}]}
+//   /report          {id, token, player_id, reason, note, email} -> {ok}   (a report is also a block)
+//   GET /rank/top                                        -> {top:[...50]}
+const http = require("http");
+const crypto = require("crypto");
+const { WebSocketServer } = require("ws");
+const { Pool } = require("pg");
+const pool = process.env.DATABASE_URL
+    ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 3 })
+    : null;
+// a dropped database connection or a stray error must never stop the server
+if (pool) pool.on("error", err => console.error("pool error:", err.message));
+process.on("uncaughtException", err => console.error("uncaught:", err && err.message));
+process.on("unhandledRejection", err => console.error("unhandled:", err && err.message));
+const NAME_FREE_MS = 72 * 3600 * 1000;           // the first 72 hours after the profile was made: the name is free
+const NAME_EVERY_MS = 90 * 24 * 3600 * 1000;     // after that: one change every three months
+const PORT = process.env.PORT || 8080;
+const LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";   // no 0 O 1 I L
+const MAX_ROOMS = 500;
+const MAX_MSG = 4096;
+const ROOM_EMPTY_MS = 2 * 60 * 1000;   // a room with nobody in it is deleted after 2 minutes
+const ROOM_IDLE_MS = 60 * 60 * 1000;   // a room without any message is deleted after 1 hour
+const MAX_BODY = 300000;               // biggest accepted stats upload (bytes)
+const BACKUP_EVERY_HOURS = 6;          // a new backup of the old stats at most every 6 hours
+const BACKUPS_KEPT = 3;
+const TOP_N = 50;                      // size of the world list that a player sees
+const TOP_FETCH = 80;                  // read a few more, because blocked players are taken out per player
+const TOP_CACHE_MS = 30 * 1000;        // the world list is read from the database at most every 30 seconds
+const REPORTS_PER_DAY = 5;             // one player can send at most 5 reports per day
+const REPORT_REASONS = ["name", "cheating", "spam", "other"];
+const FRIENDS_MAX = 100;               // most friends one player can have
+const REQUESTS_MAX = 20;               // most friend requests one player can send per day
+const ID_TRIES_PER_DAY = 5;            // tries to add a friend by ID per player and day
 
-  <div class="banner"><img src="logo.png" alt="Guess Code" width="320"></div>
-<h1>Privacy Policy</h1>
-<p class="meta">Guess Code (com.alstudio.guesscode)<br>Last updated: December 19, 2026</p>
+const rooms = new Map();               // code -> { host, guest, last, name, owner, used, guestOwner }
 
-<h2>1. Controller</h2>
-<p>
-Anas ABOU LTEAF<br>
-[Germany]<br>
-Email: <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a>
-</p>
+// ---------- profiles ----------
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sha = t => crypto.createHash("sha256").update(t).digest("hex");
 
-<h2>2. Summary</h2>
-<p>Guess Code is a number-guessing game. It has no advertising and no analytics. You can play alone, against the bot, or with another person without any account. Your statistics, settings and rank are kept on your device. When you use the online features (world rank, friends, game invitations, backup of your progress), the app creates an online profile with a random ID and stores your player name, avatar, country and statistics on our server. You can also link a mail address to your profile (an account), so that you can get your progress back on a new phone. You can delete your profile and account at any time in the app (see section 11).</p>
+const createLog = new Map();           // ip -> { n, start }  (max 10 new profiles per hour per address)
+function createAllowed(ip) {
+    const now = Date.now();
+    const e = createLog.get(ip);
+    if (!e || now - e.start > 3600000) { createLog.set(ip, { n: 1, start: now }); return true; }
+    e.n++;
+    return e.n <= 10;
+}
+setInterval(() => {
+    const now = Date.now();
+    for (const [ip, e] of createLog) if (now - e.start > 3600000) createLog.delete(ip);
+}, 10 * 60 * 1000);
 
-<h2>3. Data and purposes</h2>
-<table>
-<tr><th>Situation</th><th>Data</th><th>Purpose</th></tr>
-<tr><td>Local use</td><td>Player name, avatar, settings, statistics, rank</td><td>Run the game. Stored on your device.</td></tr>
-<tr><td>Play via Wi-Fi</td><td>Player name, avatar, rank, game moves</td><td>Sent directly between the two phones in your local network. We do not receive it.</td></tr>
-<tr><td>Play online</td><td>Player name, avatar, rank, game moves, chat messages, IP address</td><td>Sent through our relay server so that both players can play together. The server passes the data on during the game and does not store the game moves or chat messages.</td></tr>
-<tr><td>Online profile</td><td>Random player ID, secret access key (stored only as a hash), player name, avatar, country, date of creation, date of the last game, statistics (level, rank, win rates, records, streaks)</td><td>Back up your progress, show the world rank, let you find your friends, and protect the game against misuse. The server keeps up to three older copies of your statistics (at most one new copy every 6 hours) so that a wrong upload can be undone.</td></tr>
-<tr><td>World rank</td><td>Player name, avatar, country (flag), level</td><td>Shown to other players in the world list. Only players who played in the last 30 days appear in the list.</td></tr>
-<tr><td>Player profile</td><td>Player name, avatar, country, date of creation, level, rank, game statistics</td><td>Other players can open your profile from a list or from a game. They do not see your mail address.</td></tr>
-<tr><td>Friends and invitations</td><td>Friend list, friend requests, game invitations, player ID entered to add a friend</td><td>Make friends after playing together or by entering a player ID, and invite friends to a game. While the app is open it keeps a light connection to our server so that invitations can be delivered. Invitations that could not be delivered are deleted after 24 hours. The number of tries to add a friend by ID is limited to 5 per day, and the log of these tries is deleted after 2 days.</td></tr>
-<tr><td>Block and report</td><td>List of blocked players. For a report: reason, optional note (up to 100 characters), your mail address for the confirmation</td><td>Protect players against offensive names, cheating and spam. When you report a player, we receive a mail with the profile data of both players (name, avatar, country, date of creation, statistics, how many reports the reported player has). The reported player is blocked for you.</td></tr>
-<tr><td>Account with a mail address</td><td>Mail address, verification codes, time of the request, number of wrong tries</td><td>Sign up, sign in on a new phone, and confirm the deletion of your account. A code is valid for 30 minutes. Codes are stored only as a hash and are deleted after use or after expiry. The list of sent codes (mail address and time) is kept for 2 days to limit the number of codes per day. A mail address that you do not verify within 24 hours is removed from your profile.</td></tr>
-<tr><td>Support mail</td><td>Your mail address and the content of your message</td><td>Answer your question. We delete it when it is no longer needed.</td></tr>
-<tr><td>Safety backup</td><td>All data of the online profiles on our server, including mail addresses</td><td>Once a day, a backup copy of the server data is sent by mail to the private mailboxes of the controller, so that no player data is lost if the server fails. These mails are deleted regularly. A deleted profile can stay in older backup mails until they are deleted.</td></tr>
-<tr><td>Update check</td><td>IP address (technical request)</td><td>The app reads a small text file from GitHub to find out whether a new version exists.</td></tr>
-<tr><td>Background images</td><td>IP address (technical request)</td><td>The app downloads a settings file and image files from GitHub. Images are kept in the app cache on your device.</td></tr>
-</table>
-<p>As with every web request, the servers can see your IP address. We do not use it to identify you.</p>
+function clientIp(req) {
+    const f = req.headers["x-forwarded-for"];
+    return (f ? String(f).split(",")[0].trim() : req.socket.remoteAddress) || "x";
+}
 
-<h2>4. Legal basis</h2>
-<p>We process your data to provide the game and the online features you chose to use (Art. 6(1)(b) GDPR). We also process data on the basis of our legitimate interest (Art. 6(1)(f) GDPR) to keep the game safe and fair (limits, blocking, reports), to avoid the loss of data (backups), and to run and update the app.</p>
+function cleanText(v, max) {
+    return String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+}
 
-<h2>5. Recipients and service providers</h2>
-<p>
-The online server is hosted by Render (Render Services, Inc.). The database is hosted by Neon (Neon, Inc.). Mails (verification codes, report confirmations, the safety backup) are sent through Google (Google LLC, Google Apps Script and Gmail). The update file and background images are hosted by GitHub (GitHub, Inc.). These providers process data on our behalf or provide the technical connection. We do not sell your data and do not share it with other third parties. Other players see only the data described in section 3 (World rank and Player profile).
-</p>
+const cleanCountry = v => /^[A-Za-z]{2}$/.test(String(v || "")) ? String(v).toUpperCase() : null;
+const validEmail = v => v.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v);
 
-<h2>6. Transfers to third countries</h2>
-<p>These providers may process data in the United States. Where this applies, they rely on recognised safeguards such as the EU-U.S. Data Privacy Framework or standard contractual clauses.</p>
+function reply(res, code, obj) {
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(obj));
+}
 
-<h2>7. Storage period</h2>
-<ul>
-<li>Data on your device stays there until you delete it or uninstall the app.</li>
-<li>Your online profile stays until you delete it in the app. A profile that was not played for 12 months is deleted automatically. Deleting a profile removes the profile, statistics, backups, friends, requests, blocks and invitations from our server.</li>
-<li>Reports are kept as long as needed to handle them and to protect other players.</li>
-<li>Verification codes, mail logs and invitations are deleted after the short periods named in section 3.</li>
-<li>Technical logs of our providers follow their own retention rules.</li>
-</ul>
+function readBody(req) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        req.on("data", c => {
+            size += c.length;
+            if (size > MAX_BODY) { reject(new Error("too big")); req.destroy(); return; }
+            chunks.push(c);
+        });
+        req.on("end", () => {
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); }
+            catch { reject(new Error("bad json")); }
+        });
+        req.on("error", reject);
+    });
+}
 
-<h2>8. No advertising, no analytics, no tracking</h2>
-<p>The app contains no advertising, no analytics tools and no tracking technologies. We do not access your location, contacts, photos or other personal files.</p>
+async function auth(id, token) {
+    if (typeof id !== "string" || !UUID.test(id)) return null;
+    if (typeof token !== "string" || token.length < 20 || token.length > 100) return null;
+    const r = await pool.query(
+        "select id, token_hash, name, avatar, plan, pro_since, created_at from profiles where id=$1 and banned=false", [id]);
+    if (!r.rows.length) return null;
+    const p = r.rows[0];
+    const a = Buffer.from(p.token_hash), b = Buffer.from(sha(token));
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    return p;
+}
 
-<h2>9. Your rights</h2>
-<p>You have the right to access, correct and delete your data, to restrict or object to processing, and to data portability. You can change your name and avatar in the app (the name once every three months, after the first 72 hours). You can delete your data yourself (see section 11) or write to us. You also have the right to lodge a complaint with a data protection supervisory authority.</p>
+// the world list: same rank_total gets the same place. TOP_FETCH rows are cached; each caller cuts it to TOP_N
+let topCache = { t: 0, rows: [] };
+async function topList() {
+    if (Date.now() - topCache.t < TOP_CACHE_MS) return topCache.rows;
+    const r = await pool.query(
+        `select * from (
+       select p.id, p.name, p.avatar, p.country, s.level, s.rank_total,
+              rank() over (order by s.rank_total desc) as place
+         from stats s join profiles p on p.id = s.profile_id
+        where p.banned = false
+          and (p.token_hash = 'SEED' or p.last_played > now() - interval '30 days')
+     ) x
+     order by place, name
+     limit $1`, [TOP_FETCH]);
+    topCache = {
+        t: Date.now(),
+        rows: r.rows.map(x => ({
+            place: Number(x.place), id: x.id, name: x.name, avatar: x.avatar, country: x.country || "", level: x.level, rank_total: x.rank_total
+        }))
+    };
+    return topCache.rows;
+}
 
-<h2 id="delete-account">10. Delete your account and data</h2>
-<p><b>In the app:</b> open your profile (tap your avatar on the Home screen) and tap <b>Delete account</b>. If your account has a verified mail address, we send a code to that address to confirm. After the deletion your online profile and all data linked to it are removed from our server, and the app is reset like a new installation.</p>
-<p><b>Without the app:</b> if you no longer have the app, write to <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a> from the mail address of your account, or with your player ID, and we delete your data. We may ask you to confirm that the profile is yours.</p>
+async function placeOf(rankTotal) {
+    const pl = await pool.query(
+        `select count(*) + 1 as place from stats s join profiles q on q.id = s.profile_id
+      where q.banned = false and s.rank_total > $1
+        and (q.token_hash = 'SEED' or q.last_played > now() - interval '30 days')`, [rankTotal]);
+    return Number(pl.rows[0].place);
+}
 
-<h2>11. Children</h2>
-<p>The app is not directed at children under 13 and does not knowingly collect personal data from children.</p>
+// report mail: a small Google script sends the mails (to the support mailbox, and the confirmation to the reporter)
+const MAIL_HOOK_URL = process.env.MAIL_HOOK_URL || "";
+const MAIL_HOOK_SECRET = process.env.MAIL_HOOK_SECRET || "";
+const REASON_TEXT = { name: "Offensive name or avatar", cheating: "Cheating", spam: "Spam", other: "Other" };
+async function sendReportMail(rep) {
+    if (!MAIL_HOOK_URL || !MAIL_HOOK_SECRET) return false;
+    try {
+        const r = await fetch(MAIL_HOOK_URL, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain" },
+            body: JSON.stringify({ secret: MAIL_HOOK_SECRET, ...rep })
+        });
+        return (await r.text()).trim() === "ok";
+    } catch (e) { console.log("report mail", e.message); return false; }
+}
 
-<h2>12. Changes</h2>
-<p>If the app changes, for example by adding advertising or new online features, we will update this policy before the change goes live and show the new date at the top.</p>
+// how I stand with another player: friends, sent (I asked), received (he asked), none
+async function relationTo(me, other) {
+    if (String(me).toLowerCase() === String(other).toLowerCase()) return "self";
+    const r = await pool.query(
+        `select (select count(*) from friends where a=$1 and b=$2)::int as f,
+                (select count(*) from friend_requests where from_id=$1 and to_id=$2)::int as s,
+                (select count(*) from friend_requests where from_id=$2 and to_id=$1)::int as r`, [me, other]);
+    const x = r.rows[0];
+    return x.f ? "friends" : x.s ? "sent" : x.r ? "received" : "none";
+}
 
-<h2>13. Contact</h2>
-<p>Questions about privacy, support and deletion requests: <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a></p>
+// both players become friends (two rows), and the open requests between them are removed
+async function makeFriends(a, b) {
+    const c = await pool.connect();
+    try {
+        await c.query("begin");
+        await c.query("insert into friends (a, b) values ($1,$2), ($2,$1) on conflict do nothing", [a, b]);
+        await c.query("delete from friend_requests where (from_id=$1 and to_id=$2) or (from_id=$2 and to_id=$1)", [a, b]);
+        await c.query("commit");
+    } catch (e) {
+        try { await c.query("rollback"); } catch { }
+        throw e;
+    } finally {
+        c.release();
+    }
+}
 
-</body>
-</html>
+// ---------- mail accounts ----------
+const MAIL_CODE_MS = 30 * 60 * 1000;        // a code is valid for 30 minutes
+const MAIL_CLAIM_MS = 24 * 3600 * 1000;     // an unverified mail is reserved for 24 hours
+const MAIL_CODES_PER_DAY = 5;               // per mail address
+const MAIL_CODES_PER_PROFILE = 10;          // per player per day
+const MAIL_TRIES = 5;                       // wrong tries per code
+const mailNorm = v => cleanText(v, 120).toLowerCase();
+
+async function inTx(fn) {
+    const c = await pool.connect();
+    try {
+        await c.query("begin");
+        const out = await fn(c);
+        await c.query("commit");
+        return out;
+    } catch (e) {
+        try { await c.query("rollback"); } catch { }
+        throw e;
+    } finally {
+        c.release();
+    }
+}
+
+function dropOnline(id) {                   // the old phone of an account must reconnect
+    const w = online.get(String(id).toLowerCase());
+    if (w) { try { w.close(); } catch { } }
+}
+
+// returns ok, bad, expired or locked
+async function checkCode(email, code) {
+    code = String(code || "").replace(/\s/g, "");
+    if (/^\d{6}$/.test(code)) {                       // one single step: only one phone can use the code
+        const d = await pool.query(
+            "delete from mail_codes where email=$1 and code_hash=$2 and expires_at > now() and tries < $3 returning 1",
+            [email, sha(email + "|" + code), MAIL_TRIES]);
+        if (d.rows.length) return "ok";
+    }
+    const r = await pool.query("select expires_at, tries from mail_codes where email=$1", [email]);
+    if (!r.rows.length || new Date(r.rows[0].expires_at) < new Date()) return "expired";
+    if (r.rows[0].tries >= MAIL_TRIES) return "locked";
+    await pool.query("update mail_codes set tries = tries + 1 where email=$1", [email]);
+    return "bad";
+}
+
+// removes a player and everything that belongs to him
+async function deleteProfileRows(c, id) {
+    await c.query("delete from friends where a=$1 or b=$1", [id]);
+    await c.query("delete from friend_requests where from_id=$1 or to_id=$1", [id]);
+    await c.query("delete from friend_request_log where from_id=$1", [id]);
+    await c.query("delete from blocks where blocker=$1 or blocked=$1", [id]);
+    await c.query("delete from game_invites where from_id=$1 or to_id=$1", [id]);
+    await c.query("delete from mail_tickets where profile_id=$1 or target_id=$1", [id]);
+    await c.query("delete from stats_backups where profile_id=$1", [id]);
+    await c.query("delete from rating_log where profile_id=$1", [id]);
+    await c.query("delete from stats where profile_id=$1", [id]);
+    await c.query("delete from profiles where id=$1", [id]);
+}
+
+async function takeTicket(c, profileId, ticket) {
+    if (typeof ticket !== "string" || ticket.length < 20 || ticket.length > 100) return null;
+    const r = await c.query(
+        "delete from mail_tickets where ticket_hash=$1 and profile_id=$2 and expires_at > now() returning target_id",
+        [sha(ticket), profileId]);
+    return r.rows.length ? r.rows[0].target_id : null;
+}
+
+// the facts about one player for the report mail
+async function playerInfo(id) {
+    const r = await pool.query(
+        `select p.id, p.name, p.avatar, p.country, p.created_at, p.email_verified_at, s.level, s.rank_total, s.data
+           from profiles p left join stats s on s.profile_id = p.id where p.id=$1`, [id]);
+    const x = r.rows[0];
+    if (!x) return "unknown player";
+    const d = x.data || {};
+    const m = (label, k) => { const v = d[k] || {}; return "  " + label + ": N " + (v.N | 0) + ", S " + (v.S | 0) + ", L " + (v.L | 0); };
+    const rep = (await pool.query("select count(*)::int as n from reports where reported_id=$1", [id])).rows[0].n;
+    const fr = (await pool.query("select count(*)::int as n from friends where a=$1", [id])).rows[0].n;
+    return [
+        "Name: " + x.name,
+        "Avatar: " + x.avatar,
+        "Country: " + (x.country || "-"),
+        "Created: " + new Date(x.created_at).toISOString().slice(0, 10),
+        "Mail verified: " + (x.email_verified_at ? "yes" : "no"),
+        "Level: " + (x.level == null ? "-" : x.level) + "  (rank " + (x.rank_total == null ? "-" : Number(x.rank_total).toFixed(2)) + ")",
+        "Friends: " + fr,
+        "Reports against this player: " + rep,
+        "Stats:",
+        m("Solo", "Solo"), m("Easy", "Easy"), m("Pro", "Pro"), m("Genius", "Genius"), m("Friend", "Friend"),
+        "ID: " + x.id
+    ].join("\n");
+}
+
+const API_PATHS = ["/profile/create", "/profile/update", "/profile/delete", "/stats/save", "/stats/load", "/rank", "/player",
+    "/block", "/unblock", "/blocks", "/report", "/friends", "/friend/request", "/friend/accept", "/friend/deny", "/friend/remove", "/friend/cancel", "/friend/by-id", "/feedback/rating",
+    "/mail/status", "/mail/request", "/mail/verify", "/mail/import", "/mail/overwrite"];
+
+async function api(req, res, path) {
+    const body = await readBody(req);
+
+    if (path === "/profile/create") {
+        if (!createAllowed(clientIp(req))) return reply(res, 429, { error: "slow down" });
+        const name = cleanText(body.name, 20);
+        if (!name) return reply(res, 400, { error: "name" });
+        const token = crypto.randomBytes(32).toString("hex");
+        const r = await pool.query(
+            "insert into profiles (token_hash, name, avatar, country) values ($1,$2,$3,$4) returning id",
+            [sha(token), name, cleanText(body.avatar, 60), cleanCountry(body.country)]);
+        return reply(res, 200, { id: r.rows[0].id, token });
+    }
+
+    const p = await auth(body.id, body.token);
+    if (!p) return reply(res, 401, { error: "auth" });
+
+    if (path === "/profile/update") {
+        const name = cleanText(body.name, 20);
+        if (!name) return reply(res, 400, { error: "name" });
+        const cur = (await pool.query("select name, created_at, name_changed_at from profiles where id=$1", [p.id])).rows[0];
+        let nameOk = true, lockedUntil = null, newLock = null;
+        if (cur && name !== cur.name) {
+            const free = Date.now() - new Date(cur.created_at).getTime() < NAME_FREE_MS;
+            const last = cur.name_changed_at ? new Date(cur.name_changed_at).getTime() : 0;
+            if (!free && last && Date.now() - last < NAME_EVERY_MS) {
+                nameOk = false;
+                lockedUntil = new Date(last + NAME_EVERY_MS).toISOString();
+            } else if (!free) newLock = new Date(Date.now() + NAME_EVERY_MS).toISOString();
+        }
+        await pool.query("update profiles set avatar=$2 where id=$1", [p.id, cleanText(body.avatar, 60)]);      // the avatar is always free
+        if (nameOk && cur && name !== cur.name)
+            await pool.query(newLock ? "update profiles set name=$2, name_changed_at=now() where id=$1"
+                : "update profiles set name=$2 where id=$1", [p.id, name]);
+        if (Object.prototype.hasOwnProperty.call(body, "country"))
+            await pool.query("update profiles set country=$2 where id=$1", [p.id, cleanCountry(body.country)]);
+        if (!nameOk) return reply(res, 409, { error: "name_locked", name: cur.name, name_locked_until: lockedUntil });
+        return reply(res, 200, newLock ? { ok: true, name_locked_until: newLock } : { ok: true });
+    }
+
+    if (path === "/profile/delete") {
+        const m = (await pool.query("select email, email_verified_at from profiles where id=$1", [p.id])).rows[0];
+        if (m && m.email_verified_at) {                  // a verified mail needs the code from the mail
+            const st = await checkCode(String(m.email).toLowerCase(), body.code);
+            if (st !== "ok") return reply(res, 400, { error: st });
+        }
+        await inTx(c => deleteProfileRows(c, p.id));
+        dropOnline(p.id);
+        return reply(res, 200, { ok: true });
+    }
+
+    if (path === "/stats/save") {
+        const data = body.data;
+        if (!data || typeof data !== "object" || Array.isArray(data)) return reply(res, 400, { error: "data" });
+        const rankTotal = Number(body.rank_total);
+        const level = Math.floor(Number(body.level));
+        if (!Number.isFinite(rankTotal) || rankTotal < 0 || rankTotal > 1e7) return reply(res, 400, { error: "rank" });
+        if (!Number.isFinite(level) || level < 0 || level > 100000) return reply(res, 400, { error: "level" });
+        const dataVersion = Math.floor(Number(body.data_version)) || 1;
+        const appVersion = cleanText(body.app_version, 20);
+
+        const c = await pool.connect();
+        try {
+            await c.query("begin");
+            const old = await c.query("select data from stats where profile_id=$1 for update", [p.id]);
+            if (old.rows.length) {
+                const lb = await c.query(
+                    "select 1 from stats_backups where profile_id=$1 and created_at > now() - ($2 || ' hours')::interval limit 1",
+                    [p.id, String(BACKUP_EVERY_HOURS)]);
+                if (!lb.rows.length) {
+                    await c.query("insert into stats_backups (profile_id, data) values ($1, $2::jsonb)",
+                        [p.id, JSON.stringify(old.rows[0].data)]);
+                    await c.query(
+                        `delete from stats_backups where profile_id=$1 and id not in
+               (select id from stats_backups where profile_id=$1 order by created_at desc, id desc limit $2)`,
+                        [p.id, BACKUPS_KEPT]);
+                }
+            }
+            const up = await c.query(
+                `insert into stats (profile_id, data, data_version, app_version, rank_total, level, updated_at)
+         values ($1, $2::jsonb, $3, $4, $5, $6, now())
+         on conflict (profile_id) do update set
+           data = excluded.data, data_version = excluded.data_version, app_version = excluded.app_version,
+           rank_total = excluded.rank_total, level = excluded.level, updated_at = now()
+         returning updated_at`,
+                [p.id, JSON.stringify(data), dataVersion, appVersion, rankTotal, level]);
+            await c.query("update profiles set last_played = now() where id=$1", [p.id]);
+            await c.query("commit");
+            return reply(res, 200, { ok: true, updated_at: up.rows[0].updated_at });
+        } catch (e) {
+            try { await c.query("rollback"); } catch { }
+            throw e;
+        } finally {
+            c.release();
+        }
+    }
+
+    if (path === "/stats/load") {
+        const r = await pool.query(
+            "select data, data_version, app_version, updated_at from stats where profile_id=$1", [p.id]);
+        const s = r.rows[0] || null;
+        return reply(res, 200, {
+            data: s ? s.data : null,
+            data_version: s ? s.data_version : 1,
+            app_version: s ? s.app_version : "",
+            updated_at: s ? s.updated_at : null,
+            name: p.name, avatar: p.avatar, plan: p.plan, pro_since: p.pro_since, created_at: p.created_at
+        });
+    }
+
+    if (path === "/rank") {
+        const all = await topList();
+        const bl = await pool.query("select blocked from blocks where blocker=$1", [p.id]);
+        const hidden = new Set(bl.rows.map(r => r.blocked));
+        const top = all.filter(x => !hidden.has(x.id)).slice(0, TOP_N);     // blocked players are not in my list
+        const m = await pool.query("select rank_total, level from stats where profile_id=$1", [p.id]);
+        let me = null;
+        if (m.rows.length) {
+            const nc = await pool.query("select name_changed_at from profiles where id=$1", [p.id]);
+            const last = nc.rows[0] && nc.rows[0].name_changed_at ? new Date(nc.rows[0].name_changed_at).getTime() : 0;
+            const lockUntil = last && last + NAME_EVERY_MS > Date.now() ? new Date(last + NAME_EVERY_MS).toISOString() : null;
+            me = { place: await placeOf(m.rows[0].rank_total), level: m.rows[0].level, rank_total: m.rows[0].rank_total, name_locked_until: lockUntil };
+        }
+        return reply(res, 200, { top, me });
+    }
+
+    if (path === "/player") {                            // what other players may see: no XP, no PRO, no formulas
+        const pid = body.player_id;
+        if (typeof pid !== "string" || !UUID.test(pid)) return reply(res, 400, { error: "id" });
+        const r = await pool.query(
+            `select p.id, p.name, p.avatar, p.plan, p.created_at, p.country, s.level, s.rank_total, s.data
+         from profiles p join stats s on s.profile_id = p.id
+        where p.id = $1 and p.banned = false`, [pid]);
+        if (!r.rows.length) return reply(res, 404, { error: "none" });
+        const x = r.rows[0];
+        const d = x.data || {};
+        const mode = k => {
+            const v = d[k] || {}, a = v.AvgN | 0;
+            return {
+                n: v.N | 0, s: v.S | 0, l: v.L | 0,
+                avg_secs: a > 0 ? (Number(v.SecsSum) || 0) / a : null,
+                avg_tries: a > 0 ? (Number(v.TriesSum) || 0) / a : null
+            };
+        };
+        const best = a => Array.isArray(a)
+            ? a.slice(0, 10).map(b => ({
+                tries: b.Tries | 0, secs: Number(b.Secs) || 0, score: Number(b.Score) || 0, kind: String(b.Kind || "S").slice(0, 1)
+            }))
+            : [];
+        return reply(res, 200, {
+            id: x.id, name: x.name, avatar: x.avatar, plan: x.plan, created_at: x.created_at, country: x.country || "",
+            relation: await relationTo(p.id, x.id),
+            level: x.level, rank_total: x.rank_total, place: await placeOf(x.rank_total),
+            modes: { solo: mode("Solo"), easy: mode("Easy"), pro: mode("Pro"), genius: mode("Genius"), friend: mode("Friend") },
+            best: { solo: best(d.Best), bot: best(d.BestBot), friend: best(d.BestFriend) }
+        });
+    }
+
+    // ---------- block and report ----------
+    if (path === "/block" || path === "/unblock" || path === "/report") {
+        const pid = body.player_id;
+        if (typeof pid !== "string" || !UUID.test(pid)) return reply(res, 400, { error: "id" });
+        if (pid.toLowerCase() === p.id.toLowerCase()) return reply(res, 400, { error: "self" });
+
+        if (path === "/unblock") {
+            await pool.query("delete from blocks where blocker=$1 and blocked=$2", [p.id, pid]);
+            return reply(res, 200, { ok: true });
+        }
+
+        const t = await pool.query("select id, name from profiles where id=$1", [pid]);
+        if (!t.rows.length) return reply(res, 404, { error: "none" });
+
+        if (path === "/block") {
+            await pool.query(
+                "insert into blocks (blocker, blocked) values ($1,$2) on conflict do nothing", [p.id, pid]);
+            return reply(res, 200, { ok: true });
+        }
+
+        // /report: saved, and the player is blocked at the same time
+        const reason = cleanText(body.reason, 20);
+        if (!REPORT_REASONS.includes(reason)) return reply(res, 400, { error: "reason" });
+        const note = cleanText(body.note, 100);
+        if (reason === "other" && !note) return reply(res, 400, { error: "note" });
+        const email = cleanText(body.email, 120);
+        if (!validEmail(email)) return reply(res, 400, { error: "email" });
+        const cnt = await pool.query(
+            "select count(*)::int as n from reports where reporter_id=$1 and created_at > now() - interval '1 day'", [p.id]);
+        if (cnt.rows[0].n >= REPORTS_PER_DAY) return reply(res, 429, { error: "too many" });
+        const infoReporter = await playerInfo(p.id), infoReported = await playerInfo(pid);
+        const ins = await pool.query(
+            `insert into reports (reporter_id, reporter_name, reported_id, reported_name, reason, note, email)
+             values ($1,$2,$3,$4,$5,$6,$7) returning id`,
+            [p.id, p.name, pid, t.rows[0].name, reason, note || null, email]);
+        await pool.query(
+            "insert into blocks (blocker, blocked) values ($1,$2) on conflict do nothing", [p.id, pid]);
+        reply(res, 200, { ok: true, id: String(ins.rows[0].id) });                             // the player does not wait for the mail
+        sendReportMail({
+            reporter_id: p.id, reporter_name: p.name, reported_id: pid, reported_name: t.rows[0].name,
+            reason: REASON_TEXT[reason] + " (case #" + ins.rows[0].id + ")", note, email,
+            reporter_info: infoReporter, reported_info: infoReported
+        }).then(ok => {
+            if (ok) pool.query("update reports set mail_sent = true where id = $1", [ins.rows[0].id]).catch(() => { });
+        });
+        return;
+    }
+
+    // ---------- mail accounts ----------
+    if (path === "/mail/status") {
+        await pool.query(
+            "update profiles set email=null, email_claimed_at=null where id=$1 and email is not null and email_verified_at is null and email_claimed_at < now() - interval '24 hours'", [p.id]);
+        const x = (await pool.query("select email, email_verified_at, email_claimed_at from profiles where id=$1", [p.id])).rows[0];
+        return reply(res, 200, {
+            email: x.email || null,
+            verified: !!x.email_verified_at,
+            claim_until: x.email && !x.email_verified_at && x.email_claimed_at
+                ? new Date(new Date(x.email_claimed_at).getTime() + MAIL_CLAIM_MS).toISOString() : null
+        });
+    }
+
+    if (path === "/mail/request") {                      // purpose: signup, signin or delete
+        const purpose = String(body.purpose || "");
+        if (!["signup", "signin", "delete"].includes(purpose)) return reply(res, 400, { error: "purpose" });
+        const me = (await pool.query("select email, email_verified_at from profiles where id=$1", [p.id])).rows[0];
+        let email;
+        if (purpose === "delete") {
+            if (!me.email_verified_at) return reply(res, 400, { error: "nomail" });
+            email = String(me.email).toLowerCase();
+        } else {
+            email = mailNorm(body.email);
+            if (!validEmail(email)) return reply(res, 400, { error: "email" });
+            if (me.email_verified_at) return reply(res, 409, { error: "already" });
+            const own = await pool.query("select 1 from profiles where lower(email)=$1 and email_verified_at is not null", [email]);
+            if (purpose === "signup" && own.rows.length) return reply(res, 409, { error: "exists" });
+            if (purpose === "signin" && !own.rows.length) return reply(res, 404, { error: "noaccount" });
+        }
+        const lim = (await pool.query(
+            `select (select count(*) from mail_log where email=$1 and created_at > now() - interval '1 day')::int as e,
+                    (select count(*) from mail_log where profile_id=$2 and created_at > now() - interval '1 day')::int as pr`,
+            [email, p.id])).rows[0];
+        if (lim.e >= MAIL_CODES_PER_DAY || lim.pr >= MAIL_CODES_PER_PROFILE) return reply(res, 429, { error: "limit" });
+        const cur = (await pool.query("select expires_at, tries from mail_codes where email=$1", [email])).rows[0];
+        if (cur && new Date(cur.expires_at) > new Date() && cur.tries < MAIL_TRIES)
+            return reply(res, 409, { error: "recent", retry_at: new Date(cur.expires_at).toISOString() });
+
+        const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+        const sent = await sendReportMail({ kind: "code", to: email, code, purpose });
+        if (!sent) return reply(res, 502, { error: "mail" });
+        await pool.query(
+            `insert into mail_codes (email, code_hash, expires_at, sent_at, tries)
+             values ($1, $2, now() + interval '30 minutes', now(), 0)
+             on conflict (email) do update set code_hash = excluded.code_hash, expires_at = excluded.expires_at, sent_at = now(), tries = 0`,
+            [email, sha(email + "|" + code)]);
+        await pool.query("insert into mail_log (email, profile_id) values ($1,$2)", [email, p.id]);
+        if (purpose === "signup")
+            await pool.query(
+                `update profiles set email_claimed_at = case when lower(email) = $2 and email_claimed_at is not null then email_claimed_at else now() end,
+                        email = $2, email_verified_at = null where id=$1`, [p.id, email]);
+        return reply(res, 200, { ok: true, expires_at: new Date(Date.now() + MAIL_CODE_MS).toISOString() });
+    }
+
+    if (path === "/mail/verify") {                       // purpose: signup or signin
+        const purpose = String(body.purpose || "");
+        if (purpose !== "signup" && purpose !== "signin") return reply(res, 400, { error: "purpose" });
+        const email = mailNorm(body.email);
+        if (!validEmail(email)) return reply(res, 400, { error: "email" });
+        const me = (await pool.query("select email_verified_at from profiles where id=$1", [p.id])).rows[0];
+        if (me.email_verified_at) return reply(res, 409, { error: "already" });
+        const st = await checkCode(email, body.code);
+        if (st !== "ok") return reply(res, 400, { error: st });
+
+        if (purpose === "signup") {
+            const done = await inTx(async c => {
+                const own = await c.query("select 1 from profiles where lower(email)=$1 and email_verified_at is not null", [email]);
+                if (own.rows.length) return false;
+                await c.query("update profiles set email=$2, email_verified_at=now(), email_claimed_at=null where id=$1", [p.id, email]);
+                await c.query("update profiles set email=null, email_claimed_at=null where lower(email)=$2 and email_verified_at is null and id<>$1", [p.id, email]);
+                return true;
+            });
+            if (!done) return reply(res, 409, { error: "exists" });
+            return reply(res, 200, { ok: true });
+        }
+
+        const q = (await pool.query(
+            `select p.id, p.name, p.avatar, p.country, p.created_at, coalesce(s.level,0) as level, coalesce(s.rank_total,0) as rank_total
+             from profiles p left join stats s on s.profile_id = p.id
+             where lower(p.email)=$1 and p.email_verified_at is not null and p.banned=false`, [email])).rows[0];
+        if (!q) return reply(res, 404, { error: "noaccount" });
+        const ticket = crypto.randomBytes(24).toString("hex");
+        await pool.query("delete from mail_tickets where profile_id=$1", [p.id]);
+        await pool.query("insert into mail_tickets (ticket_hash, profile_id, target_id, expires_at) values ($1,$2,$3, now() + interval '10 minutes')",
+            [sha(ticket), p.id, q.id]);
+        return reply(res, 200, {
+            ticket,
+            account: { name: q.name, avatar: q.avatar, country: q.country, created_at: q.created_at, level: q.level, rank_total: Number(q.rank_total) }
+        });
+    }
+
+    if (path === "/mail/import" || path === "/mail/overwrite") {
+        const overwrite = path === "/mail/overwrite";    // overwrite: the old account gets my current data, friends included
+        const out = await inTx(async c => {
+            const tid = await takeTicket(c, p.id, body.ticket);
+            if (!tid) return { code: 400, obj: { error: "ticket" } };
+            const q = (await c.query(
+                "select id, name, avatar, country, created_at from profiles where id=$1 and email_verified_at is not null and banned=false for update", [tid])).rows[0];
+            if (!q) return { code: 404, obj: { error: "noaccount" } };
+            const token = crypto.randomBytes(32).toString("hex");
+
+            if (overwrite) {
+                const ps = await c.query("select 1 from stats where profile_id=$1", [p.id]);
+                if (!ps.rows.length) return { code: 409, obj: { error: "nostats" } };
+                await c.query("insert into stats_backups (profile_id, data) select profile_id, data from stats where profile_id=$1", [q.id]);
+                await c.query(
+                    `delete from stats_backups where profile_id=$1 and id not in
+                     (select id from stats_backups where profile_id=$1 order by created_at desc, id desc limit $2)`, [q.id, BACKUPS_KEPT]);
+                await c.query(
+                    `insert into stats (profile_id, data, data_version, app_version, rank_total, level, updated_at)
+                     select $1, data, data_version, app_version, rank_total, level, now() from stats where profile_id=$2
+                     on conflict (profile_id) do update set data=excluded.data, data_version=excluded.data_version,
+                       app_version=excluded.app_version, rank_total=excluded.rank_total, level=excluded.level, updated_at=now()`,
+                    [q.id, p.id]);
+                const me = (await c.query("select name, avatar, country from profiles where id=$1", [p.id])).rows[0];
+                await c.query(
+                    `update profiles set name=$2::text, avatar=$3, country=$4,
+                       name_changed_at = case when name <> $2::text and now() - created_at > interval '72 hours' then now() else name_changed_at end,
+                       last_played = now() where id=$1`, [q.id, me.name, me.avatar, me.country]);
+                // friends, requests and blocks: the old ones go, mine move to the old account
+                await c.query("delete from friends where a=$1 or b=$1", [q.id]);
+                await c.query("delete from friend_requests where from_id=$1 or to_id=$1", [q.id]);
+                await c.query("delete from blocks where blocker=$1 or blocked=$1", [q.id]);
+                await c.query("delete from game_invites where from_id=$1 or to_id=$1", [q.id]);
+                await c.query("update friends set a=$1 where a=$2", [q.id, p.id]);
+                await c.query("update friends set b=$1 where b=$2", [q.id, p.id]);
+                await c.query("update friend_requests set from_id=$1 where from_id=$2", [q.id, p.id]);
+                await c.query("update friend_requests set to_id=$1 where to_id=$2", [q.id, p.id]);
+                await c.query("update blocks set blocker=$1 where blocker=$2", [q.id, p.id]);
+                await c.query("update blocks set blocked=$1 where blocked=$2", [q.id, p.id]);
+            }
+            await c.query("update profiles set token_hash=$2 where id=$1", [q.id, sha(token)]);   // one phone at a time
+            const s = overwrite ? null : (await c.query(
+                "select data, data_version, app_version, updated_at from stats where profile_id=$1", [q.id])).rows[0] || null;
+            await deleteProfileRows(c, p.id);                                                       // the temporary profile of this phone
+            const obj = { ok: true, id: q.id, token, created_at: q.created_at };
+            if (!overwrite) Object.assign(obj, {
+                name: q.name, avatar: q.avatar, country: q.country,
+                data: s ? s.data : null, data_version: s ? s.data_version : 1, app_version: s ? s.app_version : "", updated_at: s ? s.updated_at : null
+            });
+            return { code: 200, obj, qid: q.id };
+        });
+        if (out.qid) { dropOnline(out.qid); dropOnline(p.id); }
+        return reply(res, out.code, out.obj);
+    }
+
+    // ---------- friends ----------
+    if (path === "/friends") {                           // the three lists at once: friends, open requests, blocked
+        const cols = "q.id, q.name, q.avatar, q.country, coalesce(s.level, 0) as level, coalesce(s.rank_total, 0) as rank_total";
+        const list = async sql => (await pool.query(sql, [p.id])).rows.map(x => ({
+            id: x.id, name: x.name, avatar: x.avatar, country: x.country || "", level: x.level, rank_total: Number(x.rank_total) || 0
+        }));
+        const friends = await list(`select ${cols} from friends f join profiles q on q.id = f.b
+            left join stats s on s.profile_id = q.id
+            where f.a = $1 and q.banned = false
+              and not exists (select 1 from blocks x where x.blocker = $1 and x.blocked = q.id)
+            order by lower(q.name)`);
+        const requests = await list(`select ${cols} from friend_requests r join profiles q on q.id = r.from_id
+            left join stats s on s.profile_id = q.id
+            where r.to_id = $1 and q.banned = false
+              and not exists (select 1 from blocks x where x.blocker = $1 and x.blocked = q.id)
+              and not exists (select 1 from friends y where y.a = $1 and y.b = q.id)
+            order by r.created_at desc`);
+        const blocked = await list(`select ${cols} from blocks b join profiles q on q.id = b.blocked
+            left join stats s on s.profile_id = q.id where b.blocker = $1 and q.banned = false order by lower(q.name)`);
+        const sent = await list(`select ${cols} from friend_requests r join profiles q on q.id = r.to_id
+            left join stats s on s.profile_id = q.id
+            where r.from_id = $1 and q.banned = false
+              and not exists (select 1 from blocks x where x.blocker = $1 and x.blocked = q.id)
+              and not exists (select 1 from friends y where y.a = $1 and y.b = q.id)
+            order by r.created_at desc`);
+        return reply(res, 200, { friends, requests, sent, blocked });
+    }
+
+    // ---------- a rating from the player: goes to the owner by mail ----------
+    if (path === "/feedback/rating") {
+        const rating = Math.floor(Number(body.rating));
+        if (!(rating >= 1 && rating <= 5)) return reply(res, 400, { error: "rating" });
+        const recent = (await pool.query(
+            "select count(*)::int as n from rating_log where profile_id=$1 and created_at > now() - interval '6 days'", [p.id])).rows[0].n;
+        if (recent > 0) return reply(res, 429, { error: "limit" });
+        await pool.query("insert into rating_log (profile_id, rating) values ($1,$2)", [p.id, rating]);
+        const info = (await pool.query(
+            "select coalesce(s.level,0) as level, p2.country from profiles p2 left join stats s on s.profile_id = p2.id where p2.id=$1", [p.id])).rows[0] || {};
+        reply(res, 200, { ok: true });
+        sendReportMail({ kind: "rating", rating, name: p.name, id: p.id, level: info.level, country: info.country || "" });
+        return;
+    }
+
+    // ---------- add a friend by ID: 5 tries per day, then the same checks as a normal friend request ----------
+    if (path === "/friend/by-id") {
+        const q = String(body.short_id || "").replace(/[^0-9a-fA-F-]/g, "").toLowerCase();
+        if (q.length < 8 || q.length > 36) return reply(res, 400, { error: "id" });
+        const used = (await pool.query(
+            "select count(*)::int as n from id_lookup_log where from_id=$1 and created_at > now() - interval '1 day'", [p.id])).rows[0].n;
+        if (used >= ID_TRIES_PER_DAY) return reply(res, 429, { error: "limit" });
+        await pool.query("insert into id_lookup_log (from_id) values ($1)", [p.id]);
+        const f = await pool.query(
+            "select id from profiles where banned=false and token_hash not in ('SEED','TESTBOT') and id::text like $1 limit 2", [q + "%"]);
+        if (f.rows.length !== 1) return reply(res, 404, { error: "none" });
+        body.player_id = f.rows[0].id;
+        path = "/friend/request";
+    }
+
+    if (path === "/friend/request" || path === "/friend/accept" || path === "/friend/deny" || path === "/friend/remove" || path === "/friend/cancel") {
+        const pid = body.player_id;
+        if (typeof pid !== "string" || !UUID.test(pid)) return reply(res, 400, { error: "id" });
+        if (pid.toLowerCase() === p.id.toLowerCase()) return reply(res, 400, { error: "self" });
+        const t = await pool.query("select id from profiles where id=$1 and banned=false", [pid]);
+        if (!t.rows.length) return reply(res, 404, { error: "none" });
+
+        if (path === "/friend/remove") {                 // unfriend
+            await pool.query("delete from friends where (a=$1 and b=$2) or (a=$2 and b=$1)", [p.id, pid]);
+            return reply(res, 200, { ok: true });
+        }
+        if (path === "/friend/cancel") {                 // I take back my own request
+            await pool.query("delete from friend_requests where from_id=$1 and to_id=$2", [p.id, pid]);
+            return reply(res, 200, { ok: true });
+        }
+        if (path === "/friend/deny") {
+            await pool.query("delete from friend_requests where from_id=$2 and to_id=$1", [p.id, pid]);
+            return reply(res, 200, { ok: true });
+        }
+
+        const c = await pool.query(
+            `select (select count(*) from friends where a=$1)::int as mine,
+                    (select count(*) from friends where a=$2)::int as theirs,
+                    (select count(*) from friend_request_log where from_id=$1 and created_at > now() - interval '1 day')::int as open`, [p.id, pid]);
+        if (c.rows[0].mine >= FRIENDS_MAX) return reply(res, 429, { error: "my list is full" });
+        if (c.rows[0].theirs >= FRIENDS_MAX) return reply(res, 429, { error: "their list is full" });
+
+        if (path === "/friend/accept") {
+            const rq = await pool.query("select 1 from friend_requests where from_id=$2 and to_id=$1", [p.id, pid]);
+            if (!rq.rows.length) return reply(res, 404, { error: "no request" });
+            await makeFriends(p.id, pid);
+            return reply(res, 200, { ok: true });
+        }
+
+        // /friend/request
+        const bl = await pool.query(
+            "select 1 from blocks where (blocker=$1 and blocked=$2) or (blocker=$2 and blocked=$1) limit 1", [p.id, pid]);
+        if (bl.rows.length) return reply(res, 200, { ok: true, state: "sent" });          // a block: nothing happens, nobody is told
+        const fr = await pool.query("select 1 from friends where a=$1 and b=$2", [p.id, pid]);
+        if (fr.rows.length) return reply(res, 200, { ok: true, state: "friends" });
+        const back = await pool.query("select 1 from friend_requests where from_id=$2 and to_id=$1", [p.id, pid]);
+        if (back.rows.length) { await makeFriends(p.id, pid); return reply(res, 200, { ok: true, state: "friends" }); }
+        if (c.rows[0].open >= REQUESTS_MAX) return reply(res, 429, { error: "too many open requests" });
+        const ins = await pool.query("insert into friend_requests (from_id, to_id) values ($1,$2) on conflict do nothing returning from_id", [p.id, pid]);
+        if (ins.rows.length) await pool.query("insert into friend_request_log (from_id) values ($1)", [p.id]);
+        return reply(res, 200, { ok: true, state: "sent" });
+    }
+
+    if (path === "/blocks") {
+        const r = await pool.query(
+            `select q.id, q.name, q.avatar, q.country, coalesce(s.level, 0) as level
+               from blocks b join profiles q on q.id = b.blocked
+               left join stats s on s.profile_id = q.id
+              where b.blocker = $1
+              order by lower(q.name)`, [p.id]);
+        return reply(res, 200, {
+            blocks: r.rows.map(x => ({ id: x.id, name: x.name, avatar: x.avatar, country: x.country || "", level: x.level }))
+        });
+    }
+}
+
+const server = http.createServer((req, res) => {
+    const path = (req.url || "").split("?")[0];
+
+    if (path === "/ping") {                              // keep-alive and wake-up check
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+        return;
+    }
+
+    if (path === "/rank/top" && req.method === "GET") {  // public world list
+        if (!pool) return reply(res, 500, { error: "no db" });
+        topList().then(all => reply(res, 200, { top: all.slice(0, TOP_N) }))
+            .catch(e => { console.log("rank/top", e.message); reply(res, 500, { error: "server" }); });
+        return;
+    }
+
+    if (API_PATHS.includes(path)) {
+        if (req.method !== "POST") return reply(res, 405, { error: "post only" });
+        if (!pool) return reply(res, 500, { error: "no db" });
+        api(req, res, path).catch(e => {
+            console.log(path, e.message);
+            if (!res.headersSent) reply(res, e.message === "bad json" || e.message === "too big" ? 400 : 500, { error: "server" });
+        });
+        return;
+    }
+
+    if (path.startsWith("/rooms")) {      // list of games that wait for a friend
+        const list = [];
+        for (const [code, r] of rooms) {
+            if (r.host && !r.guest && !r.used) list.push({ code, name: r.name, owner: r.owner });
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(list));
+        return;
+    }
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("Guess Code relay is running. Rooms: " + rooms.size);
+});
+// ---------- game invitations: one light connection per phone while the app is open ----------
+const INVITE_KEEP_MS = 24 * 3600 * 1000;       // an invitation for an offline friend is kept this long
+const INVITES_PER_HOUR = 30;                   // most invitations one player can send per hour
+const online = new Map();                      // profile id (lower case) -> websocket
+const inviteLog = new Map();                   // profile id -> times of the last invitations
+const pipeClean = v => String(v == null ? "" : v).replace(/[|\r\n]/g, " ").trim();
+
+function inviteAllowed(id) {
+    const now = Date.now();
+    const l = (inviteLog.get(id) || []).filter(t => now - t < 3600000);
+    if (l.length >= INVITES_PER_HOUR) { inviteLog.set(id, l); return false; }
+    l.push(now);
+    inviteLog.set(id, l);
+    return true;
+}
+
+// a friend gets an invitation: at once if he is online, otherwise it is kept for him
+async function sendInvite(me, toId, mode) {
+    if (typeof toId !== "string" || !UUID.test(toId)) return;
+    toId = toId.toLowerCase();
+    if (mode !== "duel" && mode !== "race") return;
+    const f = await pool.query(
+        `select 1 from friends where a=$1 and b=$2
+           and not exists (select 1 from blocks x where (x.blocker=$1 and x.blocked=$2) or (x.blocker=$2 and x.blocked=$1))`,
+        [me.id, toId]);
+    if (!f.rows.length) return;
+    if (!inviteAllowed(me.id)) return;
+    lastInvite.set(String(me.id).toLowerCase() + ">" + toId, { mode, t: Date.now() });
+    const target = online.get(toId);
+    if (target && target.readyState === 1) {
+        const info = (await pool.query(
+            "select p.country, coalesce(s.level,0) as level from profiles p left join stats s on s.profile_id=p.id where p.id=$1", [me.id])).rows[0] || {};
+        send(target, ["INV", me.id, pipeClean(me.name), pipeClean(me.avatar), (info.level | 0), info.country || "", mode].join("|"));
+        return;
+    }
+    await pool.query(
+        `insert into game_invites (from_id, to_id, mode) values ($1,$2,$3)
+         on conflict (from_id, to_id) do update set mode = excluded.mode, created_at = now()`, [me.id, toId, mode]);
+}
+
+// when a player comes online: one message for all invitations that came while he was away
+async function offlineInvites(ws, p) {
+    const r = await pool.query(
+        `select q.id, q.name, q.avatar, q.country, coalesce(s.level,0) as level, i.created_at
+           from game_invites i join profiles q on q.id = i.from_id
+           left join stats s on s.profile_id = q.id
+          where i.to_id = $1 and q.banned = false
+            and exists (select 1 from friends f where f.a = $1 and f.b = i.from_id)
+            and not exists (select 1 from blocks x where (x.blocker=$1 and x.blocked=i.from_id) or (x.blocker=i.from_id and x.blocked=$1))
+          order by i.created_at`, [p.id]);
+    await pool.query("delete from game_invites where to_id=$1", [p.id]);
+    const rows = r.rows.filter(x => Date.now() - new Date(x.created_at).getTime() < INVITE_KEEP_MS);
+    if (!rows.length) return;
+    const first = rows[0];
+    send(ws, ["OFFLINE", first.id, pipeClean(first.name), pipeClean(first.avatar), first.level | 0, first.country || "", rows.length - 1].join("|"));
+}
+
+function presenceConnect(ws) {
+    let me = null;
+    const hello = setTimeout(() => { if (!me) { try { ws.close(); } catch { } } }, 10000);
+    ws.on("message", async (data, isBinary) => {
+        if (isBinary) return;
+        const parts = data.toString().split("|");
+        try {
+            if (!me) {
+                if (parts[0] !== "HELLO" || !pool) return;
+                const p = await auth(parts[1], parts[2]);
+                if (!p) { send(ws, "ERR|auth"); ws.close(); return; }
+                clearTimeout(hello);
+                me = p;
+                const key = String(p.id).toLowerCase();
+                const old = online.get(key);
+                online.set(key, ws);
+                if (old && old !== ws) { try { old.close(); } catch { } }
+                await offlineInvites(ws, p);
+                return;
+            }
+            if (parts[0] === "INV") await sendInvite(me, parts[1], parts[2]);
+            else if (parts[0] === "ACC") await guestAccepts(me, ws, parts[1]);
+            else if (parts[0] === "GO") hostGoes(me, ws, parts[1]);
+            else if (parts[0] === "NOTNOW") hostNotNow(me, parts[1]);
+            else if (parts[0] === "LEAVE") ws.waitingFor = null;
+        } catch (e) { console.log("presence", e.message); }
+    });
+    const gone = () => {
+        clearTimeout(hello);
+        if (me && online.get(String(me.id).toLowerCase()) === ws) online.delete(String(me.id).toLowerCase());
+    };
+    ws.on("close", gone);
+    ws.on("error", gone);
+}
+
+// ---- the match: the friend accepted (ACC), the host answers Go to game (GO) or Not now (NOTNOW) ----
+const lastInvite = new Map();                  // "from>to" -> { mode, t }
+
+async function guestAccepts(me, ws, aId) {
+    if (typeof aId !== "string" || !UUID.test(aId)) return;
+    aId = aId.toLowerCase();
+    const inv = lastInvite.get(aId + ">" + String(me.id).toLowerCase());
+    const host = online.get(aId);
+    if (!inv || Date.now() - inv.t > 3600000 || !host || host.readyState !== 1) { send(ws, "NOTNOW|" + aId); return; }
+    ws.waitingFor = aId;
+    ws.waitingMode = inv.mode;
+    ws.waitSince = Date.now();
+    const info = (await pool.query(
+        "select p.country, coalesce(s.level,0) as level from profiles p left join stats s on s.profile_id=p.id where p.id=$1", [me.id])).rows[0] || {};
+    send(host, ["READY", me.id, pipeClean(me.name), pipeClean(me.avatar), (info.level | 0), info.country || "", inv.mode].join("|"));
+}
+
+function hostGoes(me, ws, bId) {
+    if (typeof bId !== "string" || !UUID.test(bId)) return;
+    bId = bId.toLowerCase();
+    const myId = String(me.id).toLowerCase();
+    const guest = online.get(bId);
+    if (!guest || guest.readyState !== 1 || guest.waitingFor !== myId || Date.now() - guest.waitSince > 25000) {
+        send(ws, "NOTREADY|" + bId);
+        return;
+    }
+    const code = newCode();
+    if (!code) { send(ws, "NOTREADY|" + bId); return; }
+    rooms.set(code, { host: null, guest: null, last: Date.now(), name: "Invitation", owner: "", used: true, guestOwner: "" });
+    const mode = guest.waitingMode || "duel";
+    guest.waitingFor = null;
+    lastInvite.delete(myId + ">" + bId);
+    send(ws, ["MATCH", code, "host", mode, bId].join("|"));
+    send(guest, ["MATCH", code, "guest", mode, myId].join("|"));
+}
+
+function hostNotNow(me, bId) {
+    if (typeof bId !== "string" || !UUID.test(bId)) return;
+    bId = bId.toLowerCase();
+    const myId = String(me.id).toLowerCase();
+    const guest = online.get(bId);
+    if (guest && guest.waitingFor === myId) { guest.waitingFor = null; send(guest, "NOTNOW|" + myId); }
+}
+
+setInterval(() => {                                   // old invitations are deleted
+    if (pool) pool.query("delete from game_invites where created_at < now() - interval '24 hours'").catch(() => { });
+}, 60 * 60 * 1000);
+const wss = new WebSocketServer({ server, path: "/ws", maxPayload: MAX_MSG });
+
+function newCode() {
+    for (let n = 0; n < 50; n++) {
+        let c = "";
+        for (let i = 0; i < 4; i++) c += LETTERS[Math.floor(Math.random() * LETTERS.length)];
+        if (!rooms.has(c)) return c;
+    }
+    return null;
+}
+
+function send(ws, text) {
+    if (ws && ws.readyState === 1) { try { ws.send(text); } catch { } }
+}
+
+wss.on("connection", (ws, req) => {
+    const url = new URL(req.url, "http://x");
+    if (url.searchParams.get("role") === "presence") { presenceConnect(ws); return; }
+    const role = url.searchParams.get("role") === "host" ? "host" : "guest";
+    const wanted = (url.searchParams.get("code") || "").toUpperCase().trim();
+
+    const name = (url.searchParams.get("name") || "").replace(/[|\r\n]/g, " ").trim().slice(0, 40) || "Game";
+
+    const owner = (url.searchParams.get("owner") || "").slice(0, 40);
+
+    let room = wanted ? rooms.get(wanted) : undefined;
+    let code = wanted;
+    if (!room) {
+        if (role === "guest" || wanted) {            // a guest, or a host coming back to a deleted room
+            send(ws, "ERR|nocode");
+            ws.close();
+            return;
+        }
+        if (rooms.size >= MAX_ROOMS) { send(ws, "ERR|busy"); ws.close(); return; }
+        code = newCode();
+        if (!code) { send(ws, "ERR|busy"); ws.close(); return; }
+        room = { host: null, guest: null, last: Date.now(), name, owner, used: false, guestOwner: "" };
+        rooms.set(code, room);
+    }
+
+    // a second player can not push the first one out while the host decides.
+    // the same phone (same owner) may replace its own old connection.
+    if (role === "guest" && room.guest && room.guest.readyState === 1 && !room.used) {
+        if (!owner || room.guestOwner !== owner) {
+            send(ws, "ERR|busy");
+            ws.close();
+            return;
+        }
+    }
+
+    // a second connection of the same role replaces the old (maybe dead) one
+    const old = room[role];
+    room[role] = ws;
+    if (role === "guest") room.guestOwner = owner;
+    if (old && old !== ws) { try { old.close(); } catch { } }
+    room.last = Date.now();
+
+    const other = () => room[role === "host" ? "guest" : "host"];
+    send(ws, `ROOM|${code}|${other() ? 1 : 0}`);
+    send(other(), "PEER|1");
+
+    ws.on("message", (data, isBinary) => {
+        if (isBinary) return;
+        room.last = Date.now();
+        const text = data.toString();
+        if (role === "host" && text === "ACC") room.used = true;   // host accepted: the game is no longer listed
+        send(other(), text);
+    });
+
+    const gone = () => {
+        if (room[role] !== ws) return;               // already replaced by a newer connection
+        room[role] = null;
+        room.last = Date.now();
+        send(other(), "PEER|0");
+    };
+    ws.on("close", gone);
+    ws.on("error", gone);
+});
+
+// clean up rooms
+setInterval(() => {
+    const now = Date.now();
+    for (const [code, r] of rooms) {
+        const empty = !r.host && !r.guest;
+        if ((empty && now - r.last > ROOM_EMPTY_MS) || now - r.last > ROOM_IDLE_MS) {
+            try { r.host && r.host.close(); r.guest && r.guest.close(); } catch { }
+            rooms.delete(code);
+        }
+    }
+}, 30 * 1000);
+
+// ping all connections, so dead ones are found and removed
+setInterval(() => {
+    for (const ws of wss.clients) {
+        if (ws.isAlive === false) { ws.terminate(); continue; }
+        ws.isAlive = false;
+        try { ws.ping(); } catch { }
+    }
+}, 20 * 1000);
+wss.on("connection", ws => { ws.isAlive = true; ws.on("pong", () => { ws.isAlive = true; }); });
+// virtual players (token_hash = 'SEED'): one is removed for every REAL_PER_SEED real players who have a score
+const SEED_START = 20;                 // how many virtual players were added
+const REAL_PER_SEED = 5;               // one virtual player less for every 5 real players
+async function seedCleanup() {
+    if (!pool) return;
+    try {
+        const r = await pool.query(
+            `select count(*)::int as n from stats s join profiles p on p.id = s.profile_id
+        where p.token_hash not in ('SEED', 'TESTBOT') and s.rank_total > 0`);
+        const real = r.rows[0].n;
+        const allowed = Math.max(0, SEED_START - Math.floor(real / REAL_PER_SEED));
+        const del = await pool.query(
+            `delete from profiles where id in (
+         select id from profiles where token_hash = 'SEED' order by random() offset $1::int)`, [allowed]);
+        if (del.rowCount) console.log("seed cleanup: removed " + del.rowCount + ", real players " + real);
+    } catch (e) { console.log("seed cleanup", e.message); }
+}
+
+// mail cleanup: unverified mails disappear after 24 hours, old codes and logs are removed
+setInterval(() => {
+    if (!pool) return;
+    pool.query("update profiles set email=null, email_claimed_at=null where email is not null and email_verified_at is null and email_claimed_at < now() - interval '24 hours'").catch(() => { });
+    pool.query("delete from mail_codes where expires_at < now() - interval '1 day'").catch(() => { });
+    pool.query("delete from mail_log where created_at < now() - interval '2 days'").catch(() => { });
+    pool.query("delete from mail_tickets where expires_at < now()").catch(() => { });
+    pool.query("delete from id_lookup_log where created_at < now() - interval '2 days'").catch(() => { });
+}, 15 * 60 * 1000);
+
+// ---------- daily job: backup mail to the owner, then the clean-up of old profiles ----------
+const DAILY_BACKUP = process.env.DAILY_BACKUP !== "off";    // Render: set the variable DAILY_BACKUP to off to stop the daily mail
+const DAILY_HOUR = 7;                                       // Berlin time: not before 07:00
+const INACTIVE_MONTHS = 12;                                 // profiles that were not played for 12 months
+const INACTIVE_DELETE = false;                              // false = only a log line, true = delete them (switch on before the release)
+
+function berlinNow() {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23"
+    }).formatToParts(new Date()).map(x => [x.type, x.value]));
+    return { day: p.year + "-" + p.month + "-" + p.day, hour: Number(p.hour) };
+}
+
+// a table as a CSV file for Excel (German Excel: semicolon, UTF-8 with BOM)
+function csvOf(rows) {
+    if (!rows.length) return "\uFEFFno rows\r\n";
+    const cols = Object.keys(rows[0]);
+    const cell = v => {
+        if (v == null) return "";
+        if (v instanceof Date) v = v.toISOString();
+        else if (typeof v === "object") v = JSON.stringify(v);
+        v = String(v);
+        if (v.length > 32000) v = v.slice(0, 32000);           // the limit of an Excel cell
+        return /[";\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    };
+    return "\uFEFF" + [cols.join(";"), ...rows.map(r => cols.map(c => cell(r[c])).join(";"))].join("\r\n") + "\r\n";
+}
+
+async function sendBackupMail(day) {
+    const q = async sql => (await pool.query(sql)).rows;
+    const profiles = await q("select p.*, s.level, s.rank_total, s.app_version, s.updated_at as stats_updated from profiles p left join stats s on s.profile_id = p.id order by p.created_at");
+    for (const r of profiles) { r.kind = r.token_hash === "SEED" || r.token_hash === "TESTBOT" ? "virtual" : "real"; delete r.token_hash; }
+    const stats = await q("select * from stats order by profile_id");
+    const friends = await q("select * from friends");
+    const requests = await q("select * from friend_requests");
+    const blocks = await q("select * from blocks");
+    const reports = await q("select * from reports order by id");
+    const backups = await q("select * from stats_backups order by profile_id, created_at");
+    const real = profiles.filter(x => x.kind === "real");
+    let summary = [
+        "Day: " + day,
+        "Real profiles: " + real.length + " (with verified mail: " + real.filter(x => x.email_verified_at).length + ")",
+        "Virtual profiles: " + (profiles.length - real.length),
+        "Stats rows: " + stats.length + ", stats backups: " + backups.length,
+        "Friend rows: " + friends.length + ", open requests: " + requests.length,
+        "Blocks: " + blocks.length + ", reports: " + reports.length
+    ].join("\n");
+    const files = [
+        { name: "profiles_" + day + ".csv", content: csvOf(profiles) },
+        { name: "stats_" + day + ".csv", content: csvOf(stats) },
+        { name: "friends_" + day + ".csv", content: csvOf(friends) },
+        { name: "friend_requests_" + day + ".csv", content: csvOf(requests) },
+        { name: "blocks_" + day + ".csv", content: csvOf(blocks) },
+        { name: "reports_" + day + ".csv", content: csvOf(reports) },
+        { name: "full_backup_" + day + ".json", content: JSON.stringify({ day, profiles, stats, friends, friend_requests: requests, blocks, reports, stats_backups: backups }) }
+    ];
+    if (files.reduce((n, f) => n + f.content.length, 0) > 18e6) { files.splice(1, 1); summary += "\nThe stats CSV was left out: too big for a mail."; }
+    return await sendReportMail({ kind: "backup", day, summary, files });
+}
+
+async function inactiveCleanup() {
+    const r = await pool.query(
+        `select id from profiles where token_hash not in ('SEED','TESTBOT')
+           and coalesce(last_played, created_at) < now() - ($1 || ' months')::interval`, [String(INACTIVE_MONTHS)]);
+    if (!r.rows.length) return;
+    if (!INACTIVE_DELETE) { console.log("inactive profiles (log only, not deleted): " + r.rows.length); return; }
+    for (const x of r.rows) { await inTx(c => deleteProfileRows(c, x.id)); dropOnline(x.id); }
+    console.log("inactive profiles deleted: " + r.rows.length);
+}
+
+// once per day after 07:00 Berlin time: first the backup mail, the clean-up only after the backup was sent
+async function dailyJob() {
+    if (!pool) return;
+    try {
+        const t = berlinNow();
+        if (t.hour < DAILY_HOUR) return;
+        const last = (await pool.query("select value from app_state where key='daily_job'")).rows[0];
+        if (last && last.value === t.day) return;
+        if (DAILY_BACKUP && !(await sendBackupMail(t.day))) { console.log("daily backup mail failed, will try again"); return; }
+        await pool.query("insert into app_state (key, value) values ('daily_job', $1) on conflict (key) do update set value = excluded.value", [t.day]);
+        await inactiveCleanup();
+    } catch (e) { console.log("daily job", e.message); }
+}
+setInterval(dailyJob, 10 * 60 * 1000);
+setTimeout(dailyJob, 60 * 1000);
+
+setTimeout(seedCleanup, 20 * 1000);
+
+setInterval(seedCleanup, 60 * 60 * 1000);
+server.listen(PORT, () => console.log("Guess Code relay on port " + PORT));
