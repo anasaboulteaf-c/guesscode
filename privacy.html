@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Privacy Policy – Guess Code</title>
     <style>
+        html {
+            font-size: 14px
+        }
+
         body {
             font-family: system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;
             line-height: 1.6;
@@ -19,12 +23,12 @@
             background: #1f1f1f;
             border-radius: 14px;
             text-align: center;
-            padding: 18px 10px;
+            padding: 14px 10px;
             margin-bottom: 18px
         }
 
             .banner img {
-                max-width: 80%;
+                max-width: 65%;
                 height: auto
             }
 
@@ -86,24 +90,27 @@
             .meta {
                 color: #9aa8b5
             }
+
+            a {
+                color: #8fb2cf
+            }
         }
     </style>
 </head>
 <body>
 
-    <div class="banner"><img src="logo.png" alt="Guess Code" width="320"></div>
+    <div class="banner"><img src="logo.png" alt="Guess Code" width="240"></div>
     <h1>Privacy Policy</h1>
-    <p class="meta">Guess Code (com.alstudio.guesscode)<br>Last updated: December 19, 2026</p>
+    <p class="meta">Guess Code (com.alstudio.guesscode)<br>Last updated: December 21, 2026</p>
 
     <h2>1. Controller</h2>
     <p>
         Anas ABOU LTEAF<br>
-        [Germany]<br>
         Email: <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a>
     </p>
 
     <h2>2. Summary</h2>
-    <p>Guess Code is a number-guessing game. It has no advertising and no analytics. You can play alone, against the bot, or with another person without any account. Your statistics, settings and rank are kept on your device. When you use the online features (world rank, friends, game invitations, backup of your progress), the app creates an online profile with a random ID and stores your player name, avatar, country and statistics on our server. You can also link a mail address to your profile (an account), so that you can get your progress back on a new phone. You can delete your profile and account at any time in the app (see section 11).</p>
+    <p>Guess Code is a number-guessing game. It has no advertising and no analytics. You can play alone, against the bot, or with another person without any account. Your statistics, settings and rank are kept on your device. When you use the online features (world rank, friends, game invitations, backup of your progress), the app creates an online profile with a random ID and stores your player name, avatar, country and statistics on our server. You can also link a mail address to your profile (an account), so that you can get your progress back on a new phone. You can delete your profile and account at any time in the app (see section 10).</p>
 
     <h2>3. Data and purposes</h2>
     <table>
@@ -112,26 +119,28 @@
         <tr><td>Play via Wi-Fi</td><td>Player name, avatar, rank, game moves</td><td>Sent directly between the two phones in your local network. We do not receive it.</td></tr>
         <tr><td>Play online</td><td>Player name, avatar, rank, game moves, chat messages, IP address</td><td>Sent through our relay server so that both players can play together. The server passes the data on during the game and does not store the game moves or chat messages.</td></tr>
         <tr><td>Online profile</td><td>Random player ID, secret access key (stored only as a hash), player name, avatar, country, date of creation, date of the last game, statistics (level, rank, win rates, records, streaks)</td><td>Back up your progress, show the world rank, let you find your friends, and protect the game against misuse. The server keeps up to three older copies of your statistics (at most one new copy every 6 hours) so that a wrong upload can be undone.</td></tr>
-        <tr><td>World rank</td><td>Player name, avatar, country (flag), level</td><td>Shown to other players in the world list. Only players who played in the last 30 days appear in the list.</td></tr>
+        <tr><td>World rank</td><td>Player name, avatar, country (flag), level</td><td>Shown to other players in the world list. Players with a low level who have not played for 30 days are not shown in the list. Any new activity brings them back.</td></tr>
         <tr><td>Player profile</td><td>Player name, avatar, country, date of creation, level, rank, game statistics</td><td>Other players can open your profile from a list or from a game. They do not see your mail address.</td></tr>
         <tr><td>Friends and invitations</td><td>Friend list, friend requests, game invitations, player ID entered to add a friend</td><td>Make friends after playing together or by entering a player ID, and invite friends to a game. While the app is open it keeps a light connection to our server so that invitations can be delivered. Invitations that could not be delivered are deleted after 24 hours. The number of tries to add a friend by ID is limited to 5 per day, and the log of these tries is deleted after 2 days.</td></tr>
         <tr><td>Block and report</td><td>List of blocked players. For a report: reason, optional note (up to 100 characters), your mail address for the confirmation</td><td>Protect players against offensive names, cheating and spam. When you report a player, we receive a mail with the profile data of both players (name, avatar, country, date of creation, statistics, how many reports the reported player has). The reported player is blocked for you.</td></tr>
         <tr><td>Account with a mail address</td><td>Mail address, verification codes, time of the request, number of wrong tries</td><td>Sign up, sign in on a new phone, and confirm the deletion of your account. A code is valid for 30 minutes. Codes are stored only as a hash and are deleted after use or after expiry. The list of sent codes (mail address and time) is kept for 2 days to limit the number of codes per day. A mail address that you do not verify within 24 hours is removed from your profile.</td></tr>
         <tr><td>Rating</td><td>Your stars (1 to 5), player ID, player name, level, country</td><td>If you rate the game in the app, we receive your rating by mail to learn how players like the game. You can rate at most once per week. Rating on Google Play is separate and handled by Google.</td></tr>
         <tr><td>Support mail</td><td>Your mail address and the content of your message</td><td>Answer your question. We delete it when it is no longer needed.</td></tr>
-        <tr><td>Safety backup</td><td>All data of the online profiles on our server, including mail addresses</td><td>Once a day, a backup copy of the server data is sent by mail to the private mailboxes of the controller, so that no player data is lost if the server fails. These mails are deleted regularly. A deleted profile can stay in older backup mails until they are deleted.</td></tr>
+        <tr><td>Safety backup</td><td>All data of the online profiles on our server, including mail addresses</td><td>Once a day, a backup copy of the server data is sent by mail to the controller's mailboxes, so that no player data is lost if the server fails. These mails are deleted automatically after 60 days at the latest.</td></tr>
         <tr><td>Update check</td><td>IP address (technical request)</td><td>The app reads a small text file from GitHub to find out whether a new version exists.</td></tr>
         <tr><td>Background images</td><td>IP address (technical request)</td><td>The app downloads a settings file and image files from GitHub. Images are kept in the app cache on your device.</td></tr>
     </table>
     <p>As with every web request, the servers can see your IP address. We do not use it to identify you.</p>
+    <p>Providing data is voluntary. Without an online profile you can still play locally. Linking a mail address, rating the game and reporting players are optional.</p>
 
     <h2>4. Legal basis</h2>
-    <p>We process your data to provide the game and the online features you chose to use (Art. 6(1)(b) GDPR). We also process data on the basis of our legitimate interest (Art. 6(1)(f) GDPR) to keep the game safe and fair (limits, blocking, reports), to avoid the loss of data (backups), and to run and update the app.</p>
+    <p>We process your data to provide the game and the online features you chose to use, including linking a mail address, and to answer support requests about your profile (Art. 6(1)(b) GDPR). We also process data on the basis of our legitimate interest (Art. 6(1)(f) GDPR) to keep the game safe and fair (limits, blocking, reports), to avoid the loss of data (backups), to run, update and improve the app (including ratings), and to answer other messages.</p>
 
     <h2>5. Recipients and service providers</h2>
     <p>
-        The online server is hosted by Render (Render Services, Inc.). The database is hosted by Neon (Neon, Inc.). Mails (verification codes, report confirmations, the safety backup) are sent through Google (Google LLC, Google Apps Script and Gmail). The update file and background images are hosted by GitHub (GitHub, Inc.). These providers process data on our behalf or provide the technical connection. We do not sell your data and do not share it with other third parties. Other players see only the data described in section 3 (World rank and Player profile).
+        The online server is hosted by Render (Render Services, Inc.). The database is hosted by Neon (Neon, Inc.). Mails (verification codes, report confirmations, reports, ratings, the safety backup) are sent through Google (Google LLC, Google Apps Script and Gmail). Reports, ratings, support mails and the safety backup are stored in Gmail mailboxes that belong to the controller and can only be accessed by the controller. The update file and background images are hosted by GitHub (GitHub, Inc.). These providers process data on our behalf or provide the technical connection. We do not sell your data and do not share it with other third parties.
     </p>
+    <p>Other players see the data described in section 3 under World rank and Player profile. The person you play with also sees your game moves and chat messages. Players you send a friend request or game invitation to can see that it comes from you.</p>
 
     <h2>6. Transfers to third countries</h2>
     <p>These providers may process data in the United States. Where this applies, they rely on recognised safeguards such as the EU-U.S. Data Privacy Framework or standard contractual clauses.</p>
@@ -139,8 +148,10 @@
     <h2>7. Storage period</h2>
     <ul>
         <li>Data on your device stays there until you delete it or uninstall the app.</li>
-        <li>Your online profile stays until you delete it in the app. A profile that was not played for 12 months is deleted automatically. Deleting a profile removes the profile, statistics, backups, friends, requests, blocks and invitations from our server.</li>
+        <li>Your online profile stays until you delete it in the app. A profile that was not played for 12 months is deleted automatically. Deleting a profile removes the profile, statistics, older copies of the statistics, friends, requests, blocks and invitations from our server.</li>
+        <li>Safety backup mails are deleted automatically after 60 days at the latest. Data from a deleted profile may remain in them until then.</li>
         <li>Reports are kept as long as needed to handle them and to protect other players.</li>
+        <li>Ratings are kept as long as needed to evaluate them.</li>
         <li>Verification codes, mail logs and invitations are deleted after the short periods named in section 3.</li>
         <li>Technical logs of our providers follow their own retention rules.</li>
     </ul>
@@ -149,14 +160,15 @@
     <p>The app contains no advertising, no analytics tools and no tracking technologies. We do not access your location, contacts, photos or other personal files.</p>
 
     <h2>9. Your rights</h2>
-    <p>You have the right to access, correct and delete your data, to restrict or object to processing, and to data portability. You can change your name and avatar in the app (the name once every three months, after the first 72 hours). You can delete your data yourself (see section 11) or write to us. You also have the right to lodge a complaint with a data protection supervisory authority.</p>
+    <p>You have the right to access, correct and delete your data, to restrict processing, and to data portability. You can change your name and avatar in the app (the name once every three months, after the first 72 hours). If your name needs to be corrected earlier, write to us. You can delete your data yourself (see section 10) or write to us. You also have the right to lodge a complaint with a data protection supervisory authority.</p>
+    <p><b>Right to object: where we process your data on the basis of our legitimate interest (Art. 6(1)(f) GDPR), you can object at any time for reasons arising from your particular situation. A mail to us is enough.</b></p>
 
     <h2 id="delete-account">10. Delete your account and data</h2>
-    <p><b>In the app:</b> open your profile (tap your avatar on the Home screen) and tap <b>Delete account</b>. If your account has a verified mail address, we send a code to that address to confirm. After the deletion your online profile and all data linked to it are removed from our server, and the app is reset like a new installation.</p>
-    <p><b>Without the app:</b> if you no longer have the app, write to <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a> from the mail address of your account, or with your player ID, and we delete your data. We may ask you to confirm that the profile is yours.</p>
+    <p><b>In the app:</b> open your profile (tap your avatar on the Home screen) and tap <b>Delete account</b> (<b>Delete profile</b> if you have no mail address). If your account has a verified mail address, we send a code to that address to confirm. After the deletion your online profile and all data linked to it are removed from our server, and the app is reset like a new installation. Copies in safety backup mails are deleted after 60 days at the latest.</p>
+    <p><b>Without the app:</b> if you no longer have the app, write to <a href="mailto:guesscodesupport@gmail.com">guesscodesupport@gmail.com</a> from the mail address of your account, and we delete your data. We may ask you to confirm that the profile is yours. A profile without a mail address cannot be linked to a person afterwards. It is deleted automatically after 12 months without play. If you want it removed earlier, write to us with your player ID, name and country. We delete it if we can reasonably confirm that it is yours.</p>
 
     <h2>11. Children</h2>
-    <p>The app is not directed at children under 13 and does not knowingly collect personal data from children.</p>
+    <p>The app is not directed at children under 13 and does not knowingly collect personal data from them. If you believe that a child under 13 has created an online profile, write to us and we will delete it.</p>
 
     <h2>12. Changes</h2>
     <p>If the app changes, for example by adding advertising or new online features, we will update this policy before the change goes live and show the new date at the top.</p>
