@@ -1,7 +1,33 @@
 [
   {
     "q": "How does my level go up?",
-    "a": "Every round you finish counts. You gain more when you win, with fewer tries and less time. The mode matters too, from most to least:\n• Bot Genius\n• Friend games and Bot Pro (about the same)\n• Bot Easy\n• Solo"
+    "a": "Every round you finish counts. You gain more when you win, with fewer tries and less time.\nThe mode matters too. With the same result, one round is worth about:",
+    "table": [
+      [
+        "Mode",
+        "Value"
+      ],
+      [
+        "Bot Genius",
+        "100 %"
+      ],
+      [
+        "Friend",
+        "50 %"
+      ],
+      [
+        "Bot Pro",
+        "50 %"
+      ],
+      [
+        "Bot Easy",
+        "30 %"
+      ],
+      [
+        "Solo",
+        "25 %"
+      ]
+    ]
   },
   {
     "q": "Why do some players have fewer rounds but a higher level?",
