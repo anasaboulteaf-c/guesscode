@@ -1,0 +1,46 @@
+[
+  {
+    "q": "How does my level go up?",
+    "a": "Every round you finish counts. You gain more when you win, with fewer tries and less time. The mode matters too, from most to least:\n• Bot Genius\n• Friend games and Bot Pro (about the same)\n• Bot Easy\n• Solo"
+  },
+  {
+    "q": "Why do some players have fewer rounds but a higher level?",
+    "a": "Your performance counts, not only the number of rounds. Even with exactly the same rounds in the same modes, the player who needs fewer tries and less time gets the higher level. Winning more and playing stronger modes also help, so a few strong rounds can beat many weaker ones."
+  },
+  {
+    "q": "Can my level go down?",
+    "a": "No. A lost round still counts as experience and raises your level a little, but much less than a win."
+  },
+  {
+    "q": "I played many rounds with my friend today. Why is my level rising so slowly?",
+    "a": "To prevent cheating, only the first 10 friend rounds of a day count fully. After that each one counts less, until midnight. Later, rounds against random online players will always count fully."
+  },
+  {
+    "q": "What do + and − mean?",
+    "a": "+ is a right digit in the right place. − is a right digit in the wrong place. A digit that is not in the code gets no sign, or × if you switch that on in Settings."
+  },
+  {
+    "q": "I lost the round. What is the last chance?",
+    "a": "You get one more try. If you find the code, you earn half a point."
+  },
+  {
+    "q": "Can I play without internet?",
+    "a": "Yes: Solo, against the Bot, and with a friend on the same Wi-Fi. Your rank in the Leaderboard updates when the app is connected to the internet again. Online games, friends and profile changes need internet."
+  },
+  {
+    "q": "How do I keep my progress on a new phone?",
+    "a": "Sign up with your mail in your profile, then sign in on the new phone. Without this, your progress can't be restored."
+  },
+  {
+    "q": "How do I add a friend?",
+    "a": "Open a player's profile after playing together, or enter their player ID. You have 5 ID tries per day."
+  },
+  {
+    "q": "Why can't I change my name?",
+    "a": "You can change it once every 90 days. In the first 3 days after creating your profile, changes are free."
+  },
+  {
+    "q": "Why am I not in the Leaderboard?",
+    "a": "It shows only the 50 best players. Players with a low level who haven't played for 30 days are hidden until they play again."
+  }
+]
