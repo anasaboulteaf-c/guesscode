@@ -39,6 +39,10 @@
     "a": "At certain levels you earn a new title, shown under your star. A title is never lost."
   },
   {
+    "q": "Why did a long round give me so little?",
+    "a": "A round with more than 10 tries or more than 5 minutes counts much less for your skill. A round you leave unfinished counts as played, but gives nothing."
+  },
+  {
     "q": "Can my level go down?",
     "a": "No. A lost round still counts as experience and raises your level a little, but much less than a win."
   },
