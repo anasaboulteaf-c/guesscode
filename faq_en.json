@@ -1,4 +1,8 @@
 [
+    {
+    "q": "Please update the app",
+    "a": "A new version of Guess Code is on Google Play. Please open Google Play and update the app."
+  },
   {
     "q": "How does my level go up?",
     "a": "Every round you finish counts. You gain more when you win, with fewer tries and less time.\nThe mode matters too. With the same result, one round is worth about:",
